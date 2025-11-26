@@ -1,0 +1,48 @@
+__pycache__/
+*.pyc
+.idea/*
+wandb
+*.jpg
+Models
+*.out
+*.tar
+*.sbatch
+*.png
+*.o
+*.so
+*.pth
+*.json
+*.txt
+*.sh
+*.cu
+*.h
+*.cpp
+*.cuh
+*.txt.*
+DINO/output/*
+*.ipynb
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Environments
+.env
+.venv/
+venv/
+ENV/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Logs
+*.log
+
+# Credentials
+*.env
+secret*.json
+*token*.txt
