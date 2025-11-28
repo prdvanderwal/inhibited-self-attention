@@ -1,287 +1,195 @@
-from torchvision import transforms as T
-from torch.utils.data import Dataset, Subset
+import os
+from enum import Enum
+
 import torch
-import random
+import torch.distributed as dist
 
-from pytorch_lightning.loggers import WandbLogger
-from pytorch_lightning.callbacks import ModelCheckpoint
-
-# from project.augs import GeneralFourierOnline, GeneralizedPRIMEModule, PRIMEAugModule, AugMixDataset
-# from project.augs.apr import APR
-# from project.augs.prime import make_original_prime_aug_config
-
-import numpy as np
-
-try:
-    import wandb
-    from wandb.sdk.lib import RunDisabled
-    from wandb.wandb_run import Run
-except ModuleNotFoundError:
-    # needed for test mocks, these tests shall be updated
-    wandb, Run, RunDisabled = None, None, None
+import wandb
 
 
-class MyWandBLogger(WandbLogger):
+class Summary(Enum):
+    NONE = 0
+    AVERAGE = 1
+    SUM = 2
+    COUNT = 3
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+class AverageMeter(object):
+    """Computes and stores the average and current value"""
+    def __init__(self, name, fmt=':f', summary_type=Summary.AVERAGE):
+        self.name = name
+        self.fmt = fmt
+        self.summary_type = summary_type
+        self.reset()
 
-    def after_save_checkpoint(self, checkpoint_callback: ModelCheckpoint) -> None:
-        if self._log_model:
-            if checkpoint_callback.best_model_path:
-                # get the best model path
-                best_model_path = checkpoint_callback.best_model_path
-                # log the best model
-                wandb.save(best_model_path, base_path=wandb.run.dir)
+    def reset(self):
+        self.val = 0
+        self.avg = 0
+        self.sum = 0
+        self.count = 0
 
-class SurroundWithImages:
-    def __init__(self, dataset, img_sz=32, border=0):
-        self.dataset = dataset
-        self.img_sz = img_sz
-        self.border = border
+    def update(self, val, n=1):
+        self.val = val
+        self.sum += val * n
+        self.count += n
+        self.avg = self.sum / self.count
 
-    def get_random_images(self, num_samples=8):
-        return [random.choice(self.dataset)[0] for _ in range(num_samples)]
-
-    def create_composite_image(self, I, selected_images, border):
-        C, N, _ = I.size()
-
-        # Perform the crop by slicing
-        I_cropped = I[:, border:self.img_sz-border, border:self.img_sz-border]
-
-        # Update N and M after cropping
-        _, N, _ = I_cropped.size()
-
-        # Create an empty canvas of size 3N x 3N with 3 channels
-        composite_image = torch.zeros((C, 3 * N, 3 * N), device=I.device)
-
-        # Place the central image I in the middle of the canvas
-        composite_image[:, N:2*N, N:2*N] = I_cropped
-
-        # Define the positions to place the 8 images
-        positions = [
-            (0, 0), (0, N), (0, 2*N),
-            (N, 0),         (N, 2*N),
-            (2*N, 0), (2*N, N), (2*N, 2*N)
-        ]
-
-        # Place the 8 selected images around the central image
-        for pos, img in zip(positions, selected_images):
-            img = img[:, border:self.img_sz-border, border:self.img_sz-border]
-            composite_image[:, pos[0]:pos[0]+N, pos[1]:pos[1]+N] = img
-
-        # Calculate the start and end indices for the crop
-        start = (3*N - self.img_sz) // 2
-        end = start + self.img_sz
-
-        center_crop = composite_image[:, start:end, start:end]
-
-        return center_crop
-
-    def __call__(self, I):
-        B, C, H, W = I.size()
-        processed_images = []
-        for i in range(B):
-            selected_images = self.get_random_images()
-            composite_image = self.create_composite_image(I[i], selected_images, self.border)
-            processed_images.append(composite_image)
-        return torch.stack(processed_images)
-
-
-class SurroundTransform:
-    def __init__(self, dataset, img_sz=32, border=0):
-        self.surround_with_images = SurroundWithImages(dataset, img_sz, border)
-
-    def __call__(self, img):
-        # Apply the SurroundWithImages transformation
-        return self.surround_with_images(img)
-
-
-def get_standard_transforms(dataset, img_sz, premix='none'):
-    if dataset in ['c10', 'c100', 'tin', 'tin10']:
-        train_transform = [
-            # T.RandomCrop(img_sz, padding=4),
-            T.RandomHorizontalFlip(),
-        ]
-
-        if premix == 'ta':
-            train_transform.append(T.TrivialAugmentWide())
-        
-
-       
-        train_transform.append(T.ToTensor())
-
-        train_transform = T.Compose(train_transform)
-
-        test_transform = T.Compose([
-            T.ToTensor(),
-        ])
-    elif dataset in ['in', 'in100', 'in200', 'sun397']:
-        train_transform = [
-            T.RandomResizedCrop(img_sz, antialias=True), T.RandomHorizontalFlip(),
-        ]
-
-        if premix == 'ta':
-            train_transform.append(T.TrivialAugmentWide())
-
-        train_transform.append(T.ToTensor())
-
-        train_transform = T.Compose(train_transform)
-
-        test_transform = T.Compose([
-            T.Resize(256, antialias=True), T.CenterCrop(img_sz),
-            T.ToTensor(),
-        ])
-    else:
-        raise NotImplementedError
-    return test_transform, train_transform
-
-
-def get_param_groups(model, weight_decay, lr, lr_backbone_scale=0.1):
-    wd_params_backbone = []
-    non_wd_params_backbone = []
-    wd_params_head = []
-    non_wd_params_head = []
-
-    for n, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        apply_wd = weight_decay_param(n, p)
-        if 'backbone' in n:
-            if apply_wd:
-                wd_params_backbone.append(p)
-            else:
-                non_wd_params_backbone.append(p)
-        elif 'seg_head' in n:
-            if apply_wd:
-                wd_params_head.append(p)
-            else:
-                non_wd_params_head.append(p)
+    def all_reduce(self):
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif torch.backends.mps.is_available():
+            device = torch.device("mps")
         else:
-            # If some params don't belong clearly to backbone or head, treat as head or handle separately
-            if apply_wd:
-                wd_params_head.append(p)
-            else:
-                non_wd_params_head.append(p)
+            device = torch.device("cpu")
+        total = torch.tensor([self.sum, self.count], dtype=torch.float32, device=device)
+        dist.all_reduce(total, dist.ReduceOp.SUM, async_op=False)
+        self.sum, self.count = total.tolist()
+        self.avg = self.sum / self.count
 
-    return [
-        {"params": wd_params_backbone, "weight_decay": weight_decay, "lr": lr * lr_backbone_scale},
-        {"params": non_wd_params_backbone, "weight_decay": 0., "lr": lr * lr_backbone_scale},
-        {"params": wd_params_head, "weight_decay": weight_decay, "lr": lr},
-        {"params": non_wd_params_head, "weight_decay": 0., "lr": lr},
-    ]
-
-# def build_augmentations(training_dataset, config, image_size, train_transform):
-#     augmentations = []
-
-#     if config.enable_aug.use_prime:
-#         aug_config = make_original_prime_aug_config(config.dataset)
-
-#         if config.in_mix:
-#             if config.enable_aug.general_fourier:
-#                 _gen_fourier_aug = gen_afa_from_config(config, image_size)
-#                 aug_config.append(_gen_fourier_aug)
-
-#         prime_module = GeneralizedPRIMEModule(
-#             mixture_width=3,
-#             mixture_depth=-1,
-#             max_depth=3,
-#             aug_module=PRIMEAugModule(aug_config),
-#         )
-
-#         augmentations.append(prime_module)
-
-#     elif config.enable_aug.use_augmix:
-
-#         def make_augmix_op(order):
-#             def augmax_op(image, *args, **kwargs):
-#                 return order(image)
-
-#             return augmax_op
-
-#         pipeline = lambda aug: T.Compose([
-#             T.PILToTensor(), aug, T.ToPILImage(),
-#         ])
-
-#         extra_ops = []
-#         if config.enable_aug.general_fourier and config.in_mix:
-#             extra_ops.append(
-#                 make_augmix_op(
-#                     pipeline(
-#                         gen_afa_from_config(config, image_size)
-#                     )
-#                 )
-#             )
-
-#         if config.enable_aug.use_augmix:
-#             dataset_wrapper = AugMixDataset
-#         else:
-#             raise NotImplementedError
-
-#         training_dataset = dataset_wrapper(
-#             training_dataset,
-#             all_ops=True,
-#             extra_ops=extra_ops,
-#             preprocess=train_transform,
-#             aug_severity=3,
-#             max_depth=3,
-#             mixture_width=3,
-#             mixture_depth=-1,
-#             no_jsd=not config.use_jsd,
-#             retain_clean=config.enable_attack,
-#             img_sz=image_size,
-#         )
-#         augmentations = []
-
-#     if config.enable_aug.use_apr:
-#         augmentations.append(
-#             APR(p=0.6)
-#         )
-
-#     if not config.in_mix:
-#         if config.enable_aug.general_fourier:
-#             augmentations.append(
-#                 gen_afa_from_config(config, image_size)
-#             )
+    def __str__(self):
+        fmtstr = '{name} {val' + self.fmt + '} ({avg' + self.fmt + '})'
+        return fmtstr.format(**self.__dict__)
     
-#     # if image_surround:
-#     #     # Create the SurroundTransform instance
-#     #     surround_transform = SurroundTransform(training_dataset, img_sz=image_size, border=image_surround)
-
-#     #     # Add the custom SurroundWithImages transformation
-#     #     augmentations.append(surround_transform)
-    
-#     # print(f'Augmentations: {augmentations}')
-
-#     return training_dataset, T.Compose(augmentations), None
-
-
-def get_best_ckpt(run_id):
-    if run_id is not None:
-        ckpt_path = wandb.restore('last.ckpt', root=wandb.run.dir, replace=True).name
-    else:
-        ckpt_path = None
-    return ckpt_path
+    def summary(self):
+        fmtstr = ''
+        if self.summary_type is Summary.NONE:
+            fmtstr = ''
+        elif self.summary_type is Summary.AVERAGE:
+            fmtstr = '{name} {avg:.3f}'
+        elif self.summary_type is Summary.SUM:
+            fmtstr = '{name} {sum:.3f}'
+        elif self.summary_type is Summary.COUNT:
+            fmtstr = '{name} {count:.3f}'
+        else:
+            raise ValueError('invalid summary type %r' % self.summary_type)
+        
+        return fmtstr.format(**self.__dict__)
 
 
-def filter_dataset(dataset: Dataset, samples_per_class: int) -> Subset:
+class ProgressMeter(object):
+    def __init__(self, num_batches, meters, prefix=""):
+        self.batch_fmtstr = self._get_batch_fmtstr(num_batches)
+        self.meters = meters
+        self.prefix = prefix
+
+    def display(self, batch):
+        entries = [self.prefix + self.batch_fmtstr.format(batch)]
+        entries += [str(meter) for meter in self.meters]
+        print('\t'.join(entries))
+        
+    def display_summary(self):
+        entries = [" *"]
+        entries += [meter.summary() for meter in self.meters]
+        print(' '.join(entries))
+
+    def _get_batch_fmtstr(self, num_batches):
+        num_digits = len(str(num_batches // 1))
+        fmt = '{:' + str(num_digits) + 'd}'
+        return '[' + fmt + '/' + fmt.format(num_batches) + ']'
+
+
+def calculate_accuracy(output, target, topk=(1,), class_prob=False):
+    """Computes the accuracy over the k top predictions for the specified values of k"""
+    with torch.no_grad():
+        maxk = max(topk)
+        batch_size = target.size(0)
+        
+        # with e.g. MixUp target is now given by probabilities for each class so we need to convert to class indices
+        if class_prob:
+            _, target = target.topk(1, 1, True, True)
+            target = target.squeeze(dim=1)
+
+        _, pred = output.topk(maxk, 1, True, True)
+        pred = pred.t()
+        correct = pred.eq(target.view(1, -1).expand_as(pred))
+
+        res = []
+        for k in topk:
+            correct_k = correct[:k].reshape(-1).float().sum(0, keepdim=True)
+            res.append(correct_k.mul_(1.0 / batch_size))
+        return res
+
+
+def save_checkpoint(state, is_best, path, filename='checkpoint.pth.tar'):
+    filename = os.path.join(path, filename)
+    torch.save(state, filename)
+
+    wandb.save(filename)
+
+    if is_best:
+        best_filepath = os.path.join(path, 'model_best.pth.tar')
+        torch.save(state, best_filepath)
+        wandb.save(best_filepath)  # Log the best model separately if needed
+
+
+def gather_tensor(tensor, rank):
     """
-    Filters the given dataset to contain only a specified number of samples per class.
+    Gathers a tensor from all DDP processes.
 
     Args:
-        dataset (Dataset): The dataset to filter.
-        samples_per_class (int): The number of samples to keep per class.
+        tensor (torch.Tensor): Local tensor to gather.
+        rank (int): Current process rank.
 
     Returns:
-        Subset: A subset of the original dataset with the specified number of samples per class.
+        torch.Tensor: Concatenated tensor across all processes.
     """
-    targets = np.array(dataset.targets)
-    num_classes = len(np.unique(targets))
-    indices = []
+    tensors_gather = [torch.zeros_like(tensor) for _ in range(dist.get_world_size())]
+    dist.all_gather(tensors_gather, tensor)
+    return torch.cat(tensors_gather, dim=0)
 
-    for class_idx in range(num_classes):
-        class_indices = np.where(targets == class_idx)[0]
-        selected_indices = np.random.choice(class_indices, samples_per_class, replace=False)
-        indices.extend(selected_indices)
 
-    return Subset(dataset, indices)
+    import torch
+import torch.distributed as dist
+
+try:
+    import horovod.torch as hvd
+except ImportError:
+    hvd = None
+
+# -----------------------
+# Distributed helpers
+# -----------------------
+def broadcast_object(args, obj, src=0):
+    """Broadcast a pickle-able Python object from rank-0 to all ranks."""
+    if getattr(args, 'horovod', False):
+        return hvd.broadcast_object(obj, root_rank=src)
+    else:
+        if args.rank == src:
+            objects = [obj]
+        else:
+            objects = [None]
+        dist.broadcast_object_list(objects, src=src)
+        return objects[0]
+
+def setup(rank, world_size):
+    """Initialize the distributed process group (NCCL backend)."""
+    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+
+def cleanup():
+    """Destroy the distributed process group."""
+    dist.destroy_process_group()
+
+def is_primary(args):
+    """Check if this process is the primary one (for logging/checkpointing)."""
+    return not getattr(args, 'multiprocessing_distributed', False) \
+           or (args.multiprocessing_distributed and args.rank % args.ngpus_per_node == 0)
+
+# -----------------------
+# Training helpers
+# -----------------------
+def weight_decay_param(name, param):
+    """Determine if weight decay should be applied to a parameter."""
+    return (param.ndim >= 2 and name.endswith('weight')) or name.endswith('inhibition_strength') 
+
+# -----------------------
+# Mixup collate function
+# -----------------------
+def get_mixup_collate(num_classes=1000, alpha=0.2):
+    from torchvision.transforms import v2
+    mixup = v2.MixUp(alpha=alpha, num_classes=num_classes)
+
+    def collate(batch):
+        return mixup(*torch.utils.data.default_collate(batch))
+    
+    return collate
+
+

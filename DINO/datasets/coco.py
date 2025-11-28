@@ -415,31 +415,18 @@ class CocoDetection(torchvision.datasets.CocoDetection):
         """
         from util.misc import get_rank
         import time
-
-        import os
-        
-
-        # Also get PID as backup
-        pid = os.getpid()
-        
-
-
         
         start_time = time.time()
-        
-        #print(f"[PID{pid}] START idx={idx}", flush=True)
+
         
         try:
             img, target = super(CocoDetection, self).__getitem__(idx)
         except Exception as e:
-            #print(f"[PID{pid}] ERROR loading idx={idx}: {e}", flush=True)
             idx += 1
             img, target = super(CocoDetection, self).__getitem__(idx)
         
         image_id = self.ids[idx]
         filename = self.coco.loadImgs(image_id)[0]['file_name']
-
-        #print(f"[PID{pid}] LOADED {filename}", flush=True)
 
         target = {
             'image_id': image_id,
@@ -449,58 +436,18 @@ class CocoDetection(torchvision.datasets.CocoDetection):
         img, target = self.prepare(img, target)
         
         if self._transforms is not None:
-            #print(f"[PID{pid}] TRANSFORM_START {filename}", flush=True)
             img, target = self.safe_transform(img, target, idx=idx, filename=filename)
-            #print(f"[PID{pid}] TRANSFORM_DONE {filename}", flush=True)
 
         if self.aux_target_hacks is not None:
             for hack_runner in self.aux_target_hacks:
                 hack_name = hack_runner.__class__.__name__
-                #print(f"[PID{pid}] {hack_name}_START {filename}", flush=True)
                 target, img = hack_runner(target, img=img)
-                #print(f"[PID{pid}] {hack_name}_DONE {filename}", flush=True)
+
 
         elapsed = time.time() - start_time
-        #print(f"[PID{pid}] COMPLETE idx={idx}, {filename}, {elapsed:.2f}s", flush=True)
+
         
         return img, target
-
-
-    # def __getitem__(self, idx):
-    #     """
-    #     Output:
-    #         - target: dict of multiple items
-    #             - boxes: Tensor[num_box, 4]. \
-    #                 Init type: x0,y0,x1,y1. unnormalized data.
-    #                 Final type: cx,cy,w,h. normalized data. 
-    #     """
-    #     try:
-    #         img, target = super(CocoDetection, self).__getitem__(idx)
-    #     except:
-    #         print("Error idx: {}".format(idx))
-    #         idx += 1
-    #         img, target = super(CocoDetection, self).__getitem__(idx)
-    #     image_id = self.ids[idx]
-    #     filename = self.coco.loadImgs(image_id)[0]['file_name']  # ✅ get filename
-
-    #     # Add filename to target dict for debug or traceability
-    #     target = {
-    #         'image_id': image_id,
-    #         'annotations': target,
-    #         'filename': filename  # ✅ Include filename
-    #     }
-    #     img, target = self.prepare(img, target)
-        
-    #     if self._transforms is not None:
-    #         img, target = self.safe_transform(img, target, idx=idx, filename=filename)
-
-    #     # convert to needed format
-    #     if self.aux_target_hacks is not None:
-    #         for hack_runner in self.aux_target_hacks:
-    #             target, img = hack_runner(target, img=img)
-
-    #     return img, target
-
     def safe_transform(self, img, target, idx=None, filename=None):
         og_img, og_target = img, target
         try:
@@ -519,10 +466,6 @@ class CocoDetection(torchvision.datasets.CocoDetection):
                     print(f"NaN/Inf in boxes - {filename}")
                     img, target = fall_back(og_img, og_target)
                     return img, target
-                # if (boxes[:,2] <= boxes[:,0]).any() or (boxes[:,3] <= boxes[:,1]).any():
-                #     print(f"Invalid box geometry - {filename}")
-                #     img, target = fall_back(og_img, og_target)
-                #     return img, target
             return img, target
         except Exception as e:
             print(f"[AUG ERROR] idx={idx}, filename={filename}, err={e}", flush=True)
@@ -803,23 +746,11 @@ def build(image_set, args, ood_cat="", min_objects=None, max_objects=None):
         "train_reg": (root / "train2017", root / "annotations" / f'{mode}_train2017.json'),
         "val": (root / "val2017", root / "annotations" / f'{mode}_val2017.json'),
         "eval_debug": (root / "val2017", root / "annotations" / f'{mode}_val2017.json'),
-        "coco-b" : (root_coco_b / "val-b", root_coco_b / f'{mode}_coco-b.json'),
-        "coco-b-full": (root_coco_b / "coco-b-full", root_coco_b / f'{mode}_coco-b-full.json'), #"test": (root / "test2017", root / "annotations" / 'image_info_test-dev2017.json' )
+        "coco-b-full": (root_coco_b / "coco-b-full", root_coco_b / f'{mode}_coco-b-full.json'),
     }
     if args.ood:
         root_coco_ood = Path(args.coco_ood_path)
         PATHS["coco-ood"] = (root_coco_ood / ood_cat / "val2017", root_coco_ood / ood_cat / "annotations" / f'{mode}_val2017.json')
-    # if image_set == 'train':
-    #     coco = COCO("/tmp/dataset/coco/annotations/instances_train2017.json")
-    #     count = 0
-    #     for img_id in coco.imgs:
-    #         ann_ids = coco.getAnnIds(imgIds=[img_id], iscrowd=False)
-    #         anns = coco.loadAnns(ann_ids)
-    #         if len(anns) == 0:
-    #             count += 1
-
-    #     print(f"Images without bounding boxes: {count}")
-    #     sys.exit(0)
 
     # add some hooks to datasets
     aux_target_hacks_list = get_aux_target_hacks_list(image_set, args)
