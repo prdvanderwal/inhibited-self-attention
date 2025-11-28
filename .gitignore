@@ -6,8 +6,6 @@ wandb
 Models
 *.out
 *.tar
-*.sbatch
-*.png
 *.o
 *.so
 *.pth
