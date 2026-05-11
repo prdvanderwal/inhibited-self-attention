@@ -1,5 +1,5 @@
 # Inhibited Self-Attention (ISA)
-This repository contains the code for the paper "Inhibition is What You Also Need: Sharpening Vision Transformer Focus through Inhibited Self-Attention", which is currently under submission.
+This repository contains the code for the paper "Inhibited Self-Attention: Sharpening Focus in Vision Transformers", which is currently under submission.
 
 ## Introduction
 We introduced Inhibited Self-Attention, a novel drop-in attention mechanism that enhances selectivity in Vision Transformers. We redesigned the self-attention mechanism by integrating an inhibitory process that sharpens the focus of self-attention to objects of interest, thus increasing the reliability of vision models. By leveraging negative attention scores, typically discarded by the _Softmax_ function, our approach applies contextual inhibition to suppress irrelevant features, thus sharpening attention on objects of interest.
